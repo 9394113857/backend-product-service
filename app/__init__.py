@@ -176,7 +176,9 @@ def create_app(testing: bool = False):
     # 📦 ROUTES
     # =================================================
 
-    from app.models.product import StockOperation\n\n    from app.api.product_routes import (
+    from app.models.product import StockOperation
+
+    from app.api.product_routes import (
         product_bp,
         angular_product_bp
     )
