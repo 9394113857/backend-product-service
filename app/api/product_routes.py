@@ -67,8 +67,8 @@ def _mutate_stock(operation_type):
     data = request.get_json() or {}
     operation_id = data.get("operation_id")
     items = data.get("items") or []
-    if operation_type == "restore" and (not isinstance(operation_id, str) or not operation_id.strip()):
-        return jsonify({"error": "operation_id is required for stock restoration"}), 400
+    if not isinstance(operation_id, str) or not operation_id.strip():
+        return jsonify({"error": "operation_id is required for stock mutation"}), 400
     if not isinstance(items, list) or not items:
         return jsonify({"error": "items must be a non-empty list"}), 400
 
