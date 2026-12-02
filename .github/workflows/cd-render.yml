@@ -1,446 +1,633 @@
-# =====================================================
-# 🚀 CD - Backend Product Service Render
-# =====================================================
+# ============================================================
+# 🚀 CD - BACKEND PRODUCT SERVICE RENDER
+# ============================================================
+#
+# Repository:
+# 9394113857/Assistant-Service
+#
+# Application:
+# https://backend-product-service-ncl2.onrender.com/health
+#
+# DEPLOYMENT STRATEGY
+#
+# THREE CONTROLLED CD TRIGGERS
+#    1. Release: successful CI workflow completion for a v* tag.
+#    2. Manual: workflow_dispatch from the main branch.
+#    3. Schedule: daily at 06:00 Asia/Kolkata (00:30 UTC).
+#
+# RELEASE SAFETY
+#    - Every trigger resolves a version-tag CI run.
+#    - Both CI validation and Docker Build/Push jobs must succeed.
+#    - Manual/scheduled runs select the newest version-tag CI run
+#      and stop if that newest release attempt did not succeed.
+#    - The selected Git tag must match the CI run commit.
+#    - Release-triggered CD additionally requires the tag to match
+#      current main HEAD. Manual/scheduled CD deploy the latest
+#      successfully published release, even if main has newer
+#      unreleased commits.
+#    - CI pushes the immutable version image first, then updates
+#      :latest. Render pulls :latest only after the release gate.
+#
+# IMPORTANT:
+#    - Branch pushes and pull requests do not trigger CD.
+#    - A successful CI validation alone is not a Docker release.
+#    - All three CD paths verify BOTH required CI/Docker jobs.
+#    - CD emails are sent only after health and live-commit verification.
+#    - The Render deploy hook redeploys the configured image
+#      reference; it does not select a Docker tag itself.
+#    - Keep Render configured to use
+#      <DOCKERHUB_USERNAME>/backend-product-service:latest.
+#
+# REQUIRED GITHUB CONFIGURATION:
+#    Secret: RENDER_DEPLOY_HOOK
+###
+# After the deploy hook is accepted, CD waits 30 seconds for Render startup,
+# then verifies the application's health endpoint and live commit.
+#
+# CI workflow uses its own Docker Hub secrets:
+#    DOCKERHUB_USERNAME
+#    DOCKERHUB_TOKEN
+#
+# ============================================================
 
-name: 🚀 CD - Backend Product Service Render
+name: 🚀 CD - Backend Backend Product Service Render
 
-run-name: 🚀 Deploy ${{ github.event_name }} | ${{ github.ref_name }} | ${{ github.actor }}
+run-name: 🚀 Deploy Backend Product Service | ${{ github.event_name }} | ${{ github.event.workflow_run.head_branch || github.ref_name }} | ${{ github.actor }}
 
+# ============================================================
+# WORKFLOW TRIGGERS
+# ============================================================
 
 on:
-
-  # =====================================================
-  # 🤖 AUTOMATIC DEPLOYMENT AFTER A SUCCESSFUL CI RELEASE
-  # =====================================================
-
+  # 1. Automatic release deployment after CI completes.
   workflow_run:
     workflows:
       - "🚀 CI - Backend Product Service Render"
     types:
       - completed
 
+  # 2. Daily deployment at 06:00 IST (00:30 UTC).
+  schedule:
+    - cron: "30 0 * * *"
 
-  # =====================================================
-  # 🖐️ MANUAL DEPLOYMENT
-  # =====================================================
-
+  # 3. Allow an authorized user to start CD manually.
   workflow_dispatch:
 
 
-  # =====================================================
-  # ⏰ DAILY DEPLOYMENT
-  # 2:00 AM IST = 20:30 UTC previous day
-  # =====================================================
+# ============================================================
+# WORKFLOW PERMISSIONS
+# ============================================================
 
-  schedule:
-
-    - cron: "30 20 * * *"
-
-
-# The workflow_run token must be able to inspect the completed CI jobs.
 permissions:
   contents: read
   actions: read
 
-# Avoid overlapping automatic, manual, or scheduled deployments.
+# Prevent overlapping Render deployments.
 concurrency:
   group: backend-product-service-render-deployment
   cancel-in-progress: false
 
+# ============================================================
+# DEPLOYMENT JOB
+# ============================================================
 
 jobs:
-
-  # =====================================================
-  # 🚀 DEPLOYMENT JOB
-  # =====================================================
-
   deploy:
-
     name: 🚀 Deploy Backend Product Service
-
     runs-on: ubuntu-latest
-
     timeout-minutes: 20
 
-    # Manual and scheduled deployments remain unchanged.
-    # Automatic CD is allowed only for a successful v* tag CI run.
+    # Permit only the three requested paths:
+    # - successful version-tag CI completion
+    # - daily schedule
+    # - manual dispatch from main
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'schedule' ||
       (
         github.event_name == 'workflow_run' &&
         github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&
         startsWith(github.event.workflow_run.head_branch, 'v')
+      ) ||
+      github.event_name == 'schedule' ||
+      (
+        github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main'
       )
 
     steps:
-
-      # =====================================================
-      # 🔎 VERIFY BOTH CI AND DOCKER RELEASE JOBS
-      # =====================================================
-
-      - name: Verify CI And Docker Release Jobs
-
-        if: github.event_name == 'workflow_run'
-
+      # --------------------------------------------------------
+      # STEP 1: RESOLVE AND VERIFY A SUCCESSFUL DOCKER RELEASE
+      # --------------------------------------------------------
+      # Manual/scheduled runs scan actual Git tags and CI history.
+      # A matching branch name is not enough: both required jobs
+      # must succeed, and the run SHA must match the actual tag SHA.
+      # Branch runs with a colliding v* name have Docker skipped and
+      # are ignored. A real tag release with failed CI/Docker stops.
+      - name: 🔎 Verify CI And Docker Release Jobs
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPOSITORY: ${{ github.repository }}
-          CI_RUN_ID: ${{ github.event.workflow_run.id }}
-
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_CI_RUN_ID: ${{ github.event.workflow_run.id }}
         shell: bash
-
         run: |
           set -euo pipefail
 
-          echo "Checking completed Product Service CI run: $CI_RUN_ID"
+          API_HEADERS=(
+            --header "Accept: application/vnd.github+json"
+            --header "Authorization: Bearer $GH_TOKEN"
+            --header "X-GitHub-Api-Version: 2022-11-28"
+          )
 
-          RESPONSE=$(curl \
-            --silent \
-            --show-error \
-            --fail-with-body \
-            --header "Accept: application/vnd.github+json" \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            --header "X-GitHub-Api-Version: 2022-11-28" \
+          # Build a complete name-to-commit map from actual Git tags.
+          # The Tags API's commit.sha resolves both lightweight and
+          # annotated tags to the tagged commit.
+          TAG_PAGE=1
+          TAG_MAP_FILE="$(mktemp)"
+          : > "$TAG_MAP_FILE"
+
+          while true; do
+            TAGS_RESPONSE=$(curl --silent --show-error --fail-with-body "${API_HEADERS[@]}" \
+              "https://api.github.com/repos/$GH_REPOSITORY/tags?per_page=100&page=$TAG_PAGE")
+
+            printf '%s' "$TAGS_RESPONSE" | jq -r '
+              .[]
+              | select(.name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+([.-].*)?$"))
+              | [.name, .commit.sha]
+              | @tsv
+            ' >> "$TAG_MAP_FILE"
+
+            TAG_COUNT=$(printf '%s' "$TAGS_RESPONSE" | jq 'length')
+            if [ "$TAG_COUNT" -lt 100 ]; then
+              break
+            fi
+            TAG_PAGE=$((TAG_PAGE + 1))
+          done
+
+          if [ ! -s "$TAG_MAP_FILE" ]; then
+            echo "❌ No semantic version tags were found."
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            CI_RUN_ID="$EVENT_CI_RUN_ID"
+          else
+            echo "Scanning CI run history until the newest actual tag run is found..."
+            RUN_PAGE=1
+            SELECTED=false
+
+            while true; do
+              RUNS_RESPONSE=$(curl --silent --show-error --fail-with-body "${API_HEADERS[@]}" \
+                "https://api.github.com/repos/$GH_REPOSITORY/actions/workflows/ci-render.yml/runs?event=push&per_page=100&page=$RUN_PAGE")
+
+              RUN_COUNT=$(printf '%s' "$RUNS_RESPONSE" | jq '.workflow_runs | length')
+              if [ "$RUN_COUNT" -eq 0 ]; then
+                break
+              fi
+
+              while IFS=$'\t' read -r CANDIDATE_ID CANDIDATE_REF CANDIDATE_SHA; do
+                [ -n "$CANDIDATE_ID" ] || continue
+
+                # head_branch alone cannot distinguish a branch named
+                # v1.2.3 from a tag. Require an actual tag with the same
+                # name AND commit before examining the run's jobs.
+                TAG_SHA=$(awk -F '\t' -v tag="$CANDIDATE_REF" '$1 == tag { print $2; exit }' "$TAG_MAP_FILE")
+
+                [ -n "$TAG_SHA" ] || continue
+                if [ "$TAG_SHA" != "$CANDIDATE_SHA" ]; then
+                  continue
+                fi
+
+                echo "Checking actual tag CI run $CANDIDATE_ID ($CANDIDATE_REF)..."
+                CANDIDATE_RUN=$(curl --silent --show-error --fail-with-body "${API_HEADERS[@]}" \
+                  "https://api.github.com/repos/$GH_REPOSITORY/actions/runs/$CANDIDATE_ID")
+                CANDIDATE_CONCLUSION=$(printf '%s' "$CANDIDATE_RUN" | jq -r '.conclusion // "missing"')
+
+                CANDIDATE_JOBS=$(curl --silent --show-error --fail-with-body "${API_HEADERS[@]}" \
+                  "https://api.github.com/repos/$GH_REPOSITORY/actions/runs/$CANDIDATE_ID/jobs?per_page=100")
+                CANDIDATE_CI=$(printf '%s' "$CANDIDATE_JOBS" | jq -r '
+                  [.jobs[] | select(.name == "🧪 Test Backend Product Service")][0].conclusion // "missing"
+                ')
+                CANDIDATE_DOCKER=$(printf '%s' "$CANDIDATE_JOBS" | jq -r '
+                  [.jobs[] | select(.name == "🐳 Docker Release")][0].conclusion // "missing"
+                ')
+
+                # A branch push can share a v* name with an actual tag.
+                # Its Docker job is skipped; ignore that branch run.
+                if [ "$CANDIDATE_DOCKER" = "skipped" ] && [ "$CANDIDATE_CI" = "success" ]; then
+                  continue
+                fi
+
+                # This is the newest actual tag run. Never silently fall
+                # back to an older release if this release did not pass.
+                if [ "$CANDIDATE_CONCLUSION" != "success" ] ||
+                   [ "$CANDIDATE_CI" != "success" ] ||
+                   [ "$CANDIDATE_DOCKER" != "success" ]; then
+                  echo "❌ Newest actual version-tag run did not complete both required jobs successfully."
+                  echo "Run: $CANDIDATE_ID | CI: $CANDIDATE_CI | Docker: $CANDIDATE_DOCKER | Overall: $CANDIDATE_CONCLUSION"
+                  exit 1
+                fi
+
+                CI_RUN_ID="$CANDIDATE_ID"
+                SELECTED=true
+                break
+              done < <(
+                printf '%s' "$RUNS_RESPONSE" | jq -r '
+                  .workflow_runs[]
+                  | select(.event == "push")
+                  | [.id, .head_branch, .head_sha]
+                  | @tsv
+                ' | while IFS=$'\t' read -r ID REF SHA; do
+                  if awk -F '\t' -v tag="$REF" '$1 == tag { found=1 } END { exit !found }' "$TAG_MAP_FILE"; then
+                    printf '%s\t%s\t%s\n' "$ID" "$REF" "$SHA"
+                  fi
+                done
+              )
+
+              if [ "$SELECTED" = true ]; then
+                break
+              fi
+              if [ "$RUN_COUNT" -lt 100 ]; then
+                break
+              fi
+              RUN_PAGE=$((RUN_PAGE + 1))
+            done
+
+            if [ "$SELECTED" != true ]; then
+              echo "❌ No successful actual version-tag CI/Docker release was found."
+              exit 1
+            fi
+          fi
+
+          echo "Checking verified CI workflow run: $CI_RUN_ID"
+          RUN_RESPONSE=$(curl --silent --show-error --fail-with-body "${API_HEADERS[@]}" \
+            "https://api.github.com/repos/$GH_REPOSITORY/actions/runs/$CI_RUN_ID")
+
+          RELEASE_TAG=$(printf '%s' "$RUN_RESPONSE" | jq -r '.head_branch')
+          RELEASE_SHA=$(printf '%s' "$RUN_RESPONSE" | jq -r '.head_sha')
+          RUN_EVENT=$(printf '%s' "$RUN_RESPONSE" | jq -r '.event')
+          RUN_CONCLUSION=$(printf '%s' "$RUN_RESPONSE" | jq -r '.conclusion')
+
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$ ]] ||
+             [ "$RUN_EVENT" != "push" ] ||
+             [ "$RUN_CONCLUSION" != "success" ]; then
+            echo "❌ Selected CI run is not a successful semantic version-tag push."
+            exit 1
+          fi
+
+          TAG_SHA=$(awk -F '\t' -v tag="$RELEASE_TAG" '$1 == tag { print $2; exit }' "$TAG_MAP_FILE")
+
+          if [ -z "$TAG_SHA" ] || [ "$TAG_SHA" != "$RELEASE_SHA" ]; then
+            echo "❌ Git tag does not point to the selected CI run commit."
+            echo "Tag commit: ${TAG_SHA:-missing}"
+            echo "CI commit:  $RELEASE_SHA"
+            exit 1
+          fi
+
+          JOBS_RESPONSE=$(curl --silent --show-error --fail-with-body "${API_HEADERS[@]}" \
             "https://api.github.com/repos/$GH_REPOSITORY/actions/runs/$CI_RUN_ID/jobs?per_page=100")
 
-          TEST_RESULT=$(printf '%s' "$RESPONSE" | jq -r '
+          CI_RESULT=$(printf '%s' "$JOBS_RESPONSE" | jq -r '
             [.jobs[] | select(.name == "🧪 Test Backend Product Service")][0].conclusion // "missing"
           ')
-
-          DOCKER_RESULT=$(printf '%s' "$RESPONSE" | jq -r '
+          DOCKER_RESULT=$(printf '%s' "$JOBS_RESPONSE" | jq -r '
             [.jobs[] | select(.name == "🐳 Docker Release")][0].conclusion // "missing"
           ')
 
-          echo "Product Service test result: $TEST_RESULT"
+          echo "Release tag: $RELEASE_TAG"
+          echo "Release commit: $RELEASE_SHA"
+          echo "CI validation result: $CI_RESULT"
           echo "Docker release result: $DOCKER_RESULT"
 
-          if [ "$TEST_RESULT" != "success" ]; then
-            echo "Product Service CI tests did not succeed. Deployment stopped."
+          if [ "$CI_RESULT" != "success" ] || [ "$DOCKER_RESULT" != "success" ]; then
+            echo "❌ Both CI validation and Docker Build/Push must succeed."
             exit 1
           fi
 
-          if [ "$DOCKER_RESULT" != "success" ]; then
-            echo "Docker Release did not succeed. A skipped or failed release cannot deploy."
-            exit 1
-          fi
+          {
+            echo "CI_RUN_ID=$CI_RUN_ID"
+            echo "CI_RELEASE_TAG=$RELEASE_TAG"
+            echo "CI_RELEASE_SHA=$RELEASE_SHA"
+          } >> "$GITHUB_ENV"
 
-          echo "CI tests and Docker image release both succeeded."
+          rm -f "$TAG_MAP_FILE"
+          echo "✅ A verified version-tag Docker release is selected."
 
-
-      # =====================================================
-      # 📦 CHECKOUT
-      # =====================================================
-
-      - name: Checkout
-
+      # STEP 2: CHECKOUT MAIN BRANCH
+      # --------------------------------------------------------
+      # Render's deploy hook is assumed to target main. Checkout
+      # the branch that the Render service will actually deploy.
+      - name: 📦 Checkout Main Branch
         uses: actions/checkout@v4
-
         with:
-          # Automatic release deployments validate against main.
-          # Manual/scheduled runs retain the selected/default ref.
-          ref: ${{ github.event_name == 'workflow_run' && 'main' || github.ref }}
+          ref: main
           fetch-depth: 0
           fetch-tags: true
 
-
-      # =====================================================
-      # 🏷️ DETECT DEPLOYMENT METADATA
-      # =====================================================
-
-      - name: Detect Deployment Metadata
-
+      # --------------------------------------------------------
+      # STEP 3: DETECT AND VERIFY DEPLOYMENT METADATA
+      # --------------------------------------------------------
+      - name: 🏷️ Detect Deployment Metadata
+        id: metadata
+        shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.event.workflow_run.head_branch }}
-          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
-
-        shell: bash
-
+          ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
 
+          # Values were resolved and exported by Step 1 through GITHUB_ENV.
+          RELEASE_TAG="${CI_RELEASE_TAG:?Verified CI release tag is missing}"
+          RELEASE_SHA="${CI_RELEASE_SHA:?Verified CI release commit is missing}"
+
+          echo "======================================"
+          echo "🚀 BACKEND PRODUCT SERVICE DEPLOYMENT"
+          echo "======================================"
+
+          # Refresh the main reference and Git tags.
           git fetch --force origin main
           git fetch --force --tags
 
           MAIN_SHA=$(git rev-parse refs/remotes/origin/main)
 
-          if [ "$EVENT_NAME" = "workflow_run" ]; then
-            VERSION="$RELEASE_TAG"
+          VERSION="$RELEASE_TAG"
 
-            if [[ ! "$VERSION" =~ ^v[0-9] ]]; then
-              echo "Invalid Product Service release tag: $VERSION"
-              exit 1
-            fi
-
-            if ! git rev-parse --verify "refs/tags/$VERSION^{commit}" >/dev/null 2>&1; then
-              echo "Release tag does not exist: $VERSION"
-              exit 1
-            fi
-
-            TAG_SHA=$(git rev-parse "refs/tags/$VERSION^{commit}")
-
-            if [ "$TAG_SHA" != "$RELEASE_SHA" ]; then
-              echo "Release tag commit does not match the successful CI commit."
-              echo "Tag commit: $TAG_SHA"
-              echo "CI commit:  $RELEASE_SHA"
-              exit 1
-            fi
-
-            if [ "$TAG_SHA" != "$MAIN_SHA" ]; then
-              echo "Release tag is not the current main branch HEAD."
-              echo "Tagged commit: $TAG_SHA"
-              echo "Main HEAD:     $MAIN_SHA"
-              echo "Render deployment stopped to prevent deploying a different commit."
-              exit 1
-            fi
-
-            COMMIT="$TAG_SHA"
-            DEPLOY_TRIGGER="Successful CI and Docker version-tag release"
-          else
-            TAGS=($(git tag --sort=-v:refname))
-
-            if [ ${#TAGS[@]} -eq 0 ]; then
-              VERSION="latest"
-            else
-              VERSION="${TAGS[0]}"
-            fi
-
-            COMMIT="$GITHUB_SHA"
-
-            if [ "$EVENT_NAME" = "schedule" ]; then
-              DEPLOY_TRIGGER="Scheduled daily deployment"
-            else
-              DEPLOY_TRIGGER="Manual deployment"
-            fi
+          # Confirm the selected version tag exists and points to
+          # the exact commit from the verified CI release run.
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$ ]]; then
+            echo "❌ Invalid release version tag: $VERSION"
+            exit 1
           fi
 
+          if ! git rev-parse --verify "refs/tags/$VERSION^{commit}" >/dev/null 2>&1; then
+            echo "❌ Version tag not found: $VERSION"
+            exit 1
+          fi
+
+          TAG_SHA=$(git rev-parse "refs/tags/$VERSION^{commit}")
+          if [ "$TAG_SHA" != "$RELEASE_SHA" ]; then
+            echo "❌ Version tag does not match the verified CI run commit."
+            echo "Tag commit: $TAG_SHA"
+            echo "CI commit:  $RELEASE_SHA"
+            exit 1
+          fi
+
+          # A tag-triggered deployment must still be the current
+          # main HEAD. Manual/scheduled deployments intentionally
+          # deploy the latest successfully published release even
+          # when main contains newer, unreleased commits.
+          if [ "$EVENT_NAME" = "workflow_run" ] && [ "$TAG_SHA" != "$MAIN_SHA" ]; then
+            echo "❌ Release tag is not the current main branch HEAD."
+            echo "Tagged commit: $TAG_SHA"
+            echo "Main HEAD:     $MAIN_SHA"
+            echo "Render deployment stopped."
+            exit 1
+          fi
+
+          COMMIT="$TAG_SHA"
+
+          case "$EVENT_NAME" in
+            workflow_run)
+              TRIGGER="Successful CI and Docker version-tag release"
+              ;;
+            schedule)
+              TRIGGER="Scheduled daily deployment (06:00 IST)"
+              ;;
+            workflow_dispatch)
+              TRIGGER="Manual deployment"
+              ;;
+            *)
+              echo "❌ Unsupported deployment trigger: $EVENT_NAME"
+              exit 1
+              ;;
+          esac
+
           BRANCH="main"
-          SERVICE_URL="https://backend-product-service-ncl2.onrender.com"
+          SERVICE_URL="https://backend-product-service-ncl2.onrender.com/health"
           DEPLOY_TIME_UTC=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
           DEPLOY_TIME_IST=$(TZ='Asia/Kolkata' date +'%Y-%m-%d %H:%M:%S IST')
 
+          # Export deployment details for subsequent steps.
           {
             echo "VERSION=$VERSION"
             echo "COMMIT=$COMMIT"
             echo "BRANCH=$BRANCH"
-            echo "DEPLOY_TRIGGER=$DEPLOY_TRIGGER"
+            echo "SERVICE_URL=$SERVICE_URL"
             echo "DEPLOY_TIME_UTC=$DEPLOY_TIME_UTC"
             echo "DEPLOY_TIME_IST=$DEPLOY_TIME_IST"
-            echo "SERVICE_URL=$SERVICE_URL"
+            echo "DEPLOY_TRIGGER=$TRIGGER"
+            echo "DEPLOY_STATUS=IN_PROGRESS"
           } >> "$GITHUB_ENV"
 
-          echo "======================================"
-          echo "Backend Product Service Deployment"
-          echo "======================================"
+          echo "Service: $SERVICE_URL"
           echo "Version: $VERSION"
-          echo "Commit:  $COMMIT"
-          echo "Branch:  $BRANCH"
-          echo "Trigger: $DEPLOY_TRIGGER"
+          echo "Commit: $COMMIT"
+          echo "Branch: $BRANCH"
+          echo "Trigger: $TRIGGER"
+          echo "Docker image expected by Render: backend-product-service:latest"
+          echo "Verified CI run: $CI_RUN_ID"
+          echo "Triggered by: $ACTOR"
+          echo "UTC: $DEPLOY_TIME_UTC"
+          echo "IST: $DEPLOY_TIME_IST"
+          echo "======================================"
 
-
-      # =====================================================
-      # 🚀 TRIGGER RENDER DEPLOYMENT
-      # =====================================================
-
-      - name: Trigger Render Deploy
-
+      # --------------------------------------------------------
+      # STEP 4: TRIGGER RENDER DEPLOYMENT
+      # --------------------------------------------------------
+      - name: 🚀 Trigger Render Deployment
+        env:
+          RENDER_DEPLOY_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        shell: bash
         run: |
+          set -euo pipefail
 
-          echo "🚀 Triggering Render Deployment..."
+          if [ -z "${RENDER_DEPLOY_HOOK:-}" ]; then
+            echo "❌ RENDER_DEPLOY_HOOK secret is missing."
+            exit 1
+          fi
 
-          curl -X POST "${{ secrets.RENDER_DEPLOY_HOOK }}"
+          echo "🚀 Triggering Backend Product Service deployment..."
 
+          HTTP_STATUS=$(curl \
+            --silent \
+            --show-error \
+            --output /tmp/render_response.json \
+            --write-out "%{http_code}" \
+            --request POST \
+            --max-time 30 \
+            "$RENDER_DEPLOY_HOOK")
 
-      # =====================================================
-      # ⏳ WAIT FOR APPLICATION STARTUP
-      # =====================================================
+          echo "Render HTTP status: $HTTP_STATUS"
+          cat /tmp/render_response.json || true
 
-      - name: Wait For Startup
+          if [[ ! "$HTTP_STATUS" =~ ^2[0-9][0-9]$ ]]; then
+            echo "❌ Render deploy hook failed with HTTP $HTTP_STATUS."
+            exit 1
+          fi
 
+          echo "✅ Render accepted the deployment request."
+          
+      # --------------------------------------------------------
+      # STEP 5: FIXED RENDER STARTUP WAIT (30 SECONDS)
+      # --------------------------------------------------------
+      - name: ⏳ Wait 30 Seconds For Render Startup
+        shell: bash
         run: |
+          set -euo pipefail
 
-          echo "Waiting for application startup..."
+          echo "======================================"
+          echo "⏳ WAITING 30 SECONDS FOR RENDER STARTUP"
+          echo "======================================"
 
-          sleep 30
-
-
-      # =====================================================
-      # ❤️ HEALTH CHECK
-      # =====================================================
-
-      - name: Health Check
-
-        run: |
-
-          echo "🔍 Checking Backend Product Service Health..."
-
-
-          for i in {1..10}
-
-          do
-
-            STATUS=$(curl -s \
-              -o /dev/null \
-              -w "%{http_code}" \
-              "${{ secrets.APPLICATION_HEALTH_URL }}")
-
-
-            REMAINING=$((10 - i))
-            
-            echo "❤️ Health Check Attempt $i/10 → HTTP $STATUS | ⏳ Remaining: $REMAINING"
-
-
-            if [ "$STATUS" = "200" ]
-
-            then
-
-              echo "🟢 Backend Product Service Healthy"
-
-              echo "DEPLOY_STATUS=SUCCESS" >> $GITHUB_ENV
-
-              exit 0
-
-            fi
-
-
-            sleep 10
-
+          for ((remaining=30; remaining>=1; remaining--)); do
+            echo "Waiting ${remaining} seconds for Render startup..."
+            sleep 1
           done
 
+          echo "✅ 30-second Render startup wait completed."
+          echo "======================================"
 
-          echo "DEPLOY_STATUS=FAILED" >> $GITHUB_ENV
+      # STEP 7: VERIFY APPLICATION HEALTH AND DEPLOYED BUILD
+      # --------------------------------------------------------
+      # Require HTTP 200 and a live build.commit matching the
+      # intended commit; a generic 200 alone is not deployment proof.
+      - name: ❤️ Backend Product Service Health Check
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          echo "🔴 Backend Product Service health check failed"
+          HEALTH_URL="https://backend-product-service-ncl2.onrender.com/health"
+          EXPECTED_COMMIT="$COMMIT"
+          LIVE_COMMIT=""
+          LIVE_VERSION=""
 
+          echo "Checking application exactly once: $HEALTH_URL"
+          echo "Expected deployed commit: $EXPECTED_COMMIT"
+
+          : > /tmp/assistant-health.json
+          HTTP_CODE=$(curl --silent --show-error --output /tmp/assistant-health.json --write-out "%{http_code}" --connect-timeout 10 --max-time 20 "$HEALTH_URL" || true)
+          echo "Single health-check response: HTTP $HTTP_CODE"
+
+          if [ "$HTTP_CODE" = "200" ]; then
+            echo "Live health response:"
+            cat /tmp/assistant-health.json
+            LIVE_COMMIT=$(jq -r '.build.commit // empty' /tmp/assistant-health.json 2>/dev/null || true)
+            LIVE_VERSION=$(jq -r '.build.version // empty' /tmp/assistant-health.json 2>/dev/null || true)
+          fi
+
+          {
+            echo "HEALTH_HTTP_CODE=$HTTP_CODE"
+            echo "LIVE_COMMIT=${LIVE_COMMIT:-unknown}"
+            echo "LIVE_VERSION=${LIVE_VERSION:-unknown}"
+          } >> "$GITHUB_ENV"
+
+          if [ "$HTTP_CODE" = "200" ] && [ "$LIVE_COMMIT" = "$EXPECTED_COMMIT" ]; then
+            echo "DEPLOY_STATUS=SUCCESS" >> "$GITHUB_ENV"
+            echo "🟢 Service is UP and serving the expected commit."
+            exit 0
+          fi
+
+          echo "DEPLOY_STATUS=FAILED" >> "$GITHUB_ENV"
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "🔴 The single health check returned HTTP $HTTP_CODE."
+          else
+            echo "🔴 Live commit mismatch: live=${LIVE_COMMIT:-metadata-missing}, expected=$EXPECTED_COMMIT"
+          fi
           exit 1
 
-
-      # =====================================================
-      # 📧 DEPLOYMENT SUCCESS EMAIL
-      # =====================================================
-
+      # --------------------------------------------------------
+      # STEP 8: DEPLOYMENT SUCCESS EMAIL
+      # --------------------------------------------------------
       - name: 📧 Deployment Success Email
-
         if: success()
-
         uses: dawidd6/action-send-mail@v3
-
         with:
-
           server_address: smtp.gmail.com
-
           server_port: 465
-
           secure: true
-
           username: ${{ secrets.MAIL_USERNAME }}
-
           password: ${{ secrets.MAIL_PASSWORD }}
-
           subject: "🚀 CD SUCCESS | Backend Product Service ${{ env.VERSION }}"
-
           to: ${{ secrets.MAIL_TO }}
-
           cc: ${{ secrets.MAIL_CC }}
-
           from: Backend Product Service <${{ secrets.MAIL_USERNAME }}>
-
           body: |
+            🚀 BACKEND PRODUCT SERVICE DEPLOYMENT SUCCESS
+            Service: Backend Product Service
+            URL: ${{ env.SERVICE_URL }}
+            Health: ${{ env.DEPLOY_STATUS }} (HTTP ${{ env.HEALTH_HTTP_CODE }})
+            Version: ${{ env.VERSION }}
+            Live Version: ${{ env.LIVE_VERSION }}
+            Expected Commit: ${{ env.COMMIT }}
+            Live Commit: ${{ env.LIVE_COMMIT }}
+            Branch: ${{ env.BRANCH }}
+            Trigger: ${{ env.DEPLOY_TRIGGER }}
+            Triggered By: ${{ github.actor }}
+            Deploy Time UTC: ${{ env.DEPLOY_TIME_UTC }}
+            Deploy Time IST: ${{ env.DEPLOY_TIME_IST }}
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-            🚀 DEPLOYMENT SUCCESS
+      # STEP 9: FINAL DEPLOYMENT RESULT
+      - name: 🎉 Deployment Completed Successfully
+        if: success()
+        run: |
+          echo "======================================"
+          echo "🚀 BACKEND PRODUCT SERVICE DEPLOYMENT SUCCESS"
+          echo "======================================"
+          echo "Service: Backend Product Service"
+          echo "URL: $SERVICE_URL"
+          echo "Version: $VERSION"
+          echo "Commit: $COMMIT"
+          echo "Branch: $BRANCH"
+          echo "Trigger: $DEPLOY_TRIGGER"
+          echo "Health: $DEPLOY_STATUS"
+          echo "UTC: $DEPLOY_TIME_UTC"
+          echo "IST: $DEPLOY_TIME_IST"
+          echo "======================================"
 
-            Service:
-            Backend Product Service
-
-            URL:
-            ${{ env.SERVICE_URL }}
-
-            Version:
-            ${{ env.VERSION }}
-
-            Commit:
-            ${{ env.COMMIT }}
-
-            Branch:
-            ${{ env.BRANCH }}
-
-            Trigger:
-            ${{ env.DEPLOY_TRIGGER || github.event_name }}
-
-            Triggered By:
-            ${{ github.actor }}
-
-            Deploy Time UTC:
-            ${{ env.DEPLOY_TIME_UTC }}
-
-            Deploy Time IST:
-            ${{ env.DEPLOY_TIME_IST }}
-
-            Health:
-            ${{ env.DEPLOY_STATUS }}
-
-
-      # =====================================================
-      # ❌ DEPLOYMENT FAILURE EMAIL
-      # =====================================================
-
-      - name: ❌ Deployment Failure Email
-
+      # --------------------------------------------------------
+      # STEP 10: DEPLOYMENT FAILURE EMAIL
+      # --------------------------------------------------------
+      - name: 📧 Deployment Failure Email
         if: failure()
-
         uses: dawidd6/action-send-mail@v3
-
         with:
-
           server_address: smtp.gmail.com
-
           server_port: 465
-
           secure: true
-
           username: ${{ secrets.MAIL_USERNAME }}
-
           password: ${{ secrets.MAIL_PASSWORD }}
-
           subject: "🚨 CD FAILED | Backend Product Service"
-
           to: ${{ secrets.MAIL_TO }}
-
           cc: ${{ secrets.MAIL_CC }}
-
           from: Backend Product Service <${{ secrets.MAIL_USERNAME }}>
-
           body: |
+            🚨 BACKEND PRODUCT SERVICE DEPLOYMENT FAILED
+            Service: Backend Product Service
+            URL: https://backend-product-service-ncl2.onrender.com/health
+            Version: ${{ env.VERSION || 'not detected' }}
+            Expected Commit: ${{ env.COMMIT || github.sha }}
+            Live Commit: ${{ env.LIVE_COMMIT || 'not available' }}
+            Live Version: ${{ env.LIVE_VERSION || 'not available' }}
+            Health HTTP Status: ${{ env.HEALTH_HTTP_CODE || 'not available' }}
+            Branch: ${{ env.BRANCH || 'main' }}
+            Trigger: ${{ github.event_name }}
+            Triggered By: ${{ github.actor }}
+            Status: ${{ env.DEPLOY_STATUS || 'FAILED' }}
+            Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            Inspect GitHub Actions and Render deployment logs.
 
-            🚨 DEPLOYMENT FAILED
-
-            Service:
-            Backend Product Service
-
-            URL:
-            ${{ env.SERVICE_URL }}
-
-            Version:
-            ${{ env.VERSION }}
-
-            Commit:
-            ${{ env.COMMIT || github.sha }}
-
-            Branch:
-            ${{ env.BRANCH }}
-
-            Trigger:
-            ${{ env.DEPLOY_TRIGGER || github.event_name }}
-
-            Triggered By:
-            ${{ github.actor }}
-
-            Please check:
-
-            ❌ GitHub Actions logs
-
-            ❌ Render deployment logs
-
-            ❌ Application health endpoint
+      # STEP 11: FINAL DEPLOYMENT FAILURE LOG
+      # --------------------------------------------------------
+      - name: ❌ Deployment Failed
+        if: failure()
+        run: |
+          echo "======================================"
+          echo "🚨 BACKEND PRODUCT SERVICE DEPLOYMENT FAILED"
+          echo "======================================"
+          echo "Trigger: ${{ github.event_name }}"
+          echo "Version: ${{ env.VERSION || 'not detected' }}"
+          echo "Commit: ${{ env.COMMIT || github.sha }}"
+          echo "Branch: ${{ env.BRANCH || 'main' }}"
+          echo "Please inspect the failed step above."
+          echo "======================================"
