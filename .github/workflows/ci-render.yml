@@ -99,105 +99,11 @@ jobs:
 
 
       # =====================================
-      # 📧 CI SUCCESS EMAIL
       # =====================================
-
-      - name: 📧 CI Success Email
-
-        if: success()
-
-        uses: dawidd6/action-send-mail@v3
-
-        with:
-
-          server_address: smtp.gmail.com
-
-          server_port: 465
-
-          secure: true
-
-          username: ${{ secrets.MAIL_USERNAME }}
-
-          password: ${{ secrets.MAIL_PASSWORD }}
-
-          subject: "🚀 CI SUCCESS - Backend Product Service"
-
-          to: ${{ secrets.MAIL_TO }}
-
-          cc: ${{ secrets.MAIL_CC }}
-
-          from: Backend Product Service <${{ secrets.MAIL_USERNAME }}>
-
-          body: |
-
-            🚀 CI SUCCESS
-
-            Service:
-            Backend Product Service
-
-            Repository:
-            ${{ github.repository }}
-
-            Commit:
-            ${{ github.sha }}
-
-            Branch:
-            ${{ github.ref }}
-
-            Status:
-            Tests Passed
 
 
       # =====================================
-      # ❌ CI FAILURE EMAIL
       # =====================================
-
-      - name: ❌ CI Failure Email
-
-        if: failure()
-
-        uses: dawidd6/action-send-mail@v3
-
-        with:
-
-          server_address: smtp.gmail.com
-
-          server_port: 465
-
-          secure: true
-
-          username: ${{ secrets.MAIL_USERNAME }}
-
-          password: ${{ secrets.MAIL_PASSWORD }}
-
-          subject: "🚨 CI FAILED - Backend Product Service"
-
-          to: ${{ secrets.MAIL_TO }}
-
-          cc: ${{ secrets.MAIL_CC }}
-
-          from: Backend Product Service <${{ secrets.MAIL_USERNAME }}>
-
-          body: |
-
-            🚨 CI FAILED
-
-            Service:
-            Backend Product Service
-
-            Repository:
-            ${{ github.repository }}
-
-            Commit:
-            ${{ github.sha }}
-
-            Branch:
-            ${{ github.ref }}
-
-            Status:
-            Tests Failed
-
-            Check GitHub Actions logs.
 
 
   # =====================================================
